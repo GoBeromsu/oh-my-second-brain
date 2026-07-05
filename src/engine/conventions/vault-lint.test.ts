@@ -4,13 +4,8 @@ import { lintNoteFrontmatter } from "./vault-lint.js";
 
 // ── Inline fixtures — never touch the real vault ──────────────────────────────
 
-/**
- * A literature concept that includes an `enum` constraint on the `status`
- * field. OntologyField doesn't declare `enum` in the shared type, but the
- * YAML loader passes it through at runtime. We widen the fixture with
- * `as unknown as Concept` so the field is carried through to checkEnum().
- */
-const LITERATURE_CONCEPT = {
+/** A literature concept that includes an `enum` constraint on the `status` field. */
+const LITERATURE_CONCEPT: Concept = {
   concept: "literature",
   intent: "A processed reference.",
   folder: "references",
@@ -27,7 +22,7 @@ const LITERATURE_CONCEPT = {
     { name: "tags", type: "list", required: false, intent: "Topical tags." },
     { name: "created_by", type: "string", required: false, intent: "Authoring agent." },
   ],
-} as unknown as Concept;
+};
 
 /** Folders where the routing-law check fires. */
 const AGENT_ZONES = new Set(["references"]);

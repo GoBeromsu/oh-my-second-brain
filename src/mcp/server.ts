@@ -12,6 +12,7 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 import { parseNote } from "../conventions/frontmatter.js";
 import { validateFrontmatter } from "../conventions/validate.js";
+import { lintVault } from "../engine/conventions/vault-lint.js";
 import {
   commitCapture,
   prepareCapture,
@@ -272,6 +273,27 @@ export const omsMcpTools: Tool[] = [
         },
       },
       required: ["notePath"],
+    },
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+  },
+  {
+    name: "oms_vault_audit",
+    title: "Oh My Second Brain vault audit",
+    description:
+      "Scan vault notes against the active ontology (allowlist/required/type/enum/routing-law) and return a structured violation report. Read-only; the CLI counterpart is `oms audit`.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        folder: {
+          type: "string",
+          description: "Restrict the scan to one top-level vault folder, for example \"30. Literature Notes\".",
+        },
+      },
     },
     annotations: {
       readOnlyHint: true,
@@ -646,6 +668,21 @@ export function createOMSMcpServer(opts: OMSMcpServerOptions): Server {
         hasFrontmatter,
         valid: result.valid,
         violations: result.violations,
+      });
+    }
+
+    if (request.params.name === "oms_vault_audit") {
+      const folder = stringArg(args, "folder");
+      const { ontology, source } = await activeOntology(vault);
+      const report = await lintVault(vault, ontology, { folder });
+      return jsonText({
+        vault,
+        ontologySource: source,
+        folder: folder ?? null,
+        scannedNotes: report.scannedNotes,
+        excludedNotes: report.excludedNotes,
+        clean: report.clean,
+        violations: report.violations,
       });
     }
 

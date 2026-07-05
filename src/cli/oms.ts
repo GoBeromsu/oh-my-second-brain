@@ -8,7 +8,6 @@ import { stringify as yamlStringify, parse as yamlParse } from "yaml";
 import { loadOntology } from "../ontology/loader.js";
 import { resolveConcept } from "../ontology/resolver.js";
 import { parseNote } from "../conventions/frontmatter.js";
-import { validateFrontmatter } from "../conventions/validate.js";
 import { detectLinkIssues } from "../conventions/lint.js";
 import { runMcpServer } from "../mcp/server.js";
 import { runPreToolUse } from "../hook/pre-tool-use.js";
@@ -16,10 +15,18 @@ import { runPostToolUse } from "../hook/post-tool-use.js";
 import { resolveBundledAssetPaths } from "../runtime/assets.js";
 import {
   collectObservedFields,
+  collectObservedFieldValues,
   mergeObservedFieldsIntoConcept,
   parseLensDefinitions,
   type ObservedField,
+  type ObservedFieldValueDrift,
 } from "../setup/axis.js";
+import {
+  routingLawStrictFolders,
+  lintNoteFrontmatter,
+  lintVault,
+  type VaultLintViolation,
+} from "../engine/conventions/vault-lint.js";
 import {
   checkUpdateNotice,
   formatUpdateNotice,
@@ -33,7 +40,7 @@ import {
   type RuntimeSelection,
 } from "../install/hosts.js";
 import { isSemanticCliCommand, runSemanticCli } from "./semantic.js";
-import type { Concept, FieldType, FolderBinding, OntologyField, OntologyLens, Taxonomy } from "../ontology/types.js";
+import type { Concept, FieldType, FolderBinding, Ontology, OntologyField, OntologyLens, Taxonomy } from "../ontology/types.js";
 
 // ---------------------------------------------------------------------------
 // Path helpers
@@ -600,6 +607,10 @@ export async function runDoctor(opts: { vault: string }): Promise<number> {
     }
 
     const ontology = await loadOntology(ontologyDir);
+    // Routing-law fires only in agent-EXCLUSIVE zones — see
+    // routingLawStrictFolders() docstring for why broader agent-writable
+    // zones are advisory-only.
+    const agentZones = routingLawStrictFolders(ontology);
 
     const skipDirs = new Set(["node_modules"]);
     let totalNotes = 0;
@@ -621,13 +632,13 @@ export async function runDoctor(opts: { vault: string }): Promise<number> {
       }
 
       const { frontmatter } = parseNote(raw);
-      const result = validateFrontmatter(frontmatter, concept);
+      const violations = lintNoteFrontmatter(frontmatter, relPath, concept, agentZones);
 
-      if (result.violations.length > 0) {
+      if (violations.length > 0) {
         notesWithViolations++;
-        totalViolations += result.violations.length;
+        totalViolations += violations.length;
         console.log(`\n  ${relPath} [concept: ${concept.concept}]`);
-        for (const v of result.violations) {
+        for (const v of violations) {
           console.log(`    [${v.rule}] ${v.message}`);
         }
       }
@@ -674,6 +685,128 @@ export async function runDoctor(opts: { vault: string }): Promise<number> {
 }
 
 // ---------------------------------------------------------------------------
+// runAudit
+// ---------------------------------------------------------------------------
+
+/** Fields observed on notes in `summary.folder` that the bound concept(s) do not declare. */
+function undeclaredObservedFields(
+  ontology: Ontology,
+  summary: { readonly folder: string; readonly fields: readonly ObservedField[] },
+): ObservedField[] {
+  const binding = ontology.taxonomy.folders[summary.folder];
+  if (!binding || binding.concept === null) return [...summary.fields];
+  const conceptNames = Array.isArray(binding.concept) ? binding.concept : [binding.concept];
+  const declared = new Set<string>();
+  for (const name of conceptNames) {
+    const concept = ontology.concepts.get(name);
+    if (!concept) continue;
+    for (const field of concept.fields) declared.add(field.name);
+  }
+  return summary.fields.filter((field) => !declared.has(field.name));
+}
+
+/**
+ * `oms audit` — a CI-usable, strict counterpart to `doctor`. Same five-rule
+ * lint (allowlist / required / type / enum / routing-law) via `lintVault`,
+ * but exits non-zero when violations exist instead of always exiting 0.
+ */
+export async function runAudit(opts: {
+  readonly vault: string;
+  readonly json?: boolean;
+  readonly folder?: string;
+  readonly suggestFields?: boolean;
+}): Promise<number> {
+  const { vault, json = false, folder, suggestFields = false } = opts;
+
+  const localOntologyDir = path.join(vault, ".oms");
+  let ontologyDir: string;
+  try {
+    await readdir(path.join(localOntologyDir, "concepts"));
+    ontologyDir = localOntologyDir;
+  } catch {
+    ontologyDir = bundledOntologyDir();
+  }
+
+  const ontology = await loadOntology(ontologyDir);
+  const report = await lintVault(vault, ontology, { folder });
+
+  let suggestedFields: Array<{ folder: string; fields: ObservedField[] }> = [];
+  let driftValues: readonly ObservedFieldValueDrift[] = [];
+  if (suggestFields) {
+    const observed = await collectObservedFields({ vault });
+    suggestedFields = observed
+      .map((summary) => ({
+        folder: summary.folder,
+        fields: undeclaredObservedFields(ontology, summary),
+      }))
+      .filter((summary) => summary.fields.length > 0);
+    driftValues = await collectObservedFieldValues({ vault, ontology });
+  }
+
+  if (json) {
+    console.log(
+      JSON.stringify(
+        {
+          vault,
+          scannedNotes: report.scannedNotes,
+          excludedNotes: report.excludedNotes,
+          clean: report.clean,
+          violations: report.violations,
+          ...(suggestFields ? { suggestedFields, driftValues } : {}),
+        },
+        null,
+        2,
+      ),
+    );
+  } else {
+    console.log(
+      `\nOh My Second Brain audit: ${report.scannedNotes} note(s) scanned, ${report.excludedNotes} excluded, ${report.violations.length} violation(s).`,
+    );
+
+    if (report.violations.length === 0) {
+      console.log("Vault is clean — no contract violations found.\n");
+    } else {
+      const byNote = new Map<string, VaultLintViolation[]>();
+      for (const violation of report.violations) {
+        const list = byNote.get(violation.notePath) ?? [];
+        list.push(violation);
+        byNote.set(violation.notePath, list);
+      }
+      for (const [notePath, violations] of byNote) {
+        console.log(`\n  ${notePath}`);
+        for (const v of violations) {
+          console.log(`    [${v.rule}] ${v.message}`);
+        }
+      }
+      console.log(`\n${report.violations.length} violation(s) across ${byNote.size} note(s).\n`);
+    }
+
+    if (suggestFields) {
+      console.log("--- Unregistered fields observed in vault (candidates for concept schema) ---");
+      if (suggestedFields.length === 0) {
+        console.log("  (none)");
+      }
+      for (const summary of suggestedFields) {
+        const fieldList = summary.fields.map((f) => `${f.name}:${f.type}(${f.count})`).join(", ");
+        console.log(`  ${summary.folder}: ${fieldList}`);
+      }
+
+      console.log("\n--- Enum drift: values outside declared enum (top 20 by frequency) ---");
+      const top = driftValues.slice(0, 20);
+      if (top.length === 0) {
+        console.log("  (none)");
+      }
+      for (const d of top) {
+        console.log(`  ${d.folder} / ${d.field} = "${d.value}" (${d.count})`);
+      }
+      console.log("");
+    }
+  }
+
+  return report.violations.length > 0 ? 1 : 0;
+}
+
+// ---------------------------------------------------------------------------
 // main
 // ---------------------------------------------------------------------------
 
@@ -687,6 +820,7 @@ Usage:
   oh-my-second-brain uninstall [--runtime <all|claude|codex|hermes>] [--dry-run] [--execute] [--yes]
   oh-my-second-brain update [--check] [--dry-run] [--yes] [--runtime <auto|all|claude|codex|hermes>] [--vault <path>]
   oh-my-second-brain doctor [--vault <path>]
+  oh-my-second-brain audit [--vault <path>] [--folder <name>] [--json] [--suggest-fields]
   oh-my-second-brain semantic <status|sync|query|search|vsearch|get|multi-get|collection> [options]
   oh-my-second-brain mcp [--vault <path>]
   oh-my-second-brain hook pre-tool-use [--vault <path>]
@@ -700,6 +834,10 @@ Commands:
   uninstall Remove Oh My Second Brain host adapters and MCP registration.
   update   Check for or apply an explicit package update, then refresh host adapters.
   doctor   Validate vault notes against the active ontology (includes broken-link and orphan detection).
+  audit    CI-usable ontology lint: same checks as doctor, but exits non-zero on violations.
+             --folder <name>   Restrict the scan to one top-level vault folder.
+             --json             Emit structured JSON instead of console text.
+             --suggest-fields   Also report undeclared observed fields and enum-value drift.
   semantic Native markdown semantic index/search/get commands.
   mcp      Start the read/status MCP stdio server.
   hook     Vault guard hooks for Claude Code PreToolUse / PostToolUse events.
@@ -732,6 +870,8 @@ async function main(): Promise<void> {
   let checkUpdate = false;
   let timeoutMs: number | undefined;
   let agentVault: string | undefined;
+  let auditFolder: string | undefined;
+  let jsonOutput = false;
   const unknownFlags: string[] = [];
 
   for (let i = 1; i < argv.length; i++) {
@@ -774,6 +914,11 @@ async function main(): Promise<void> {
     } else if (argv[i] === "--agent-vault" && argv[i + 1]) {
       agentVault = path.resolve(argv[i + 1]!);
       i++;
+    } else if (argv[i] === "--folder" && argv[i + 1]) {
+      auditFolder = argv[i + 1]!;
+      i++;
+    } else if (argv[i] === "--json") {
+      jsonOutput = true;
     } else if (argv[i] === "--dry-run") {
       dryRun = true;
     } else if (argv[i] === "--execute") {
@@ -849,6 +994,13 @@ async function main(): Promise<void> {
   } else if (command === "doctor") {
     process.exitCode = await runDoctor({ vault });
     await maybePrintUpdateNotice();
+  } else if (command === "audit") {
+    process.exitCode = await runAudit({
+      vault,
+      json: jsonOutput,
+      folder: auditFolder,
+      suggestFields,
+    });
   } else if (isSemanticCliCommand(command)) {
     process.exitCode = await runSemanticCli({
       argv,

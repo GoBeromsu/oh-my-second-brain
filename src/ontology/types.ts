@@ -32,6 +32,8 @@ export interface OntologyField {
   normalize?: Normalize;
   /** If true, the field must not change once written (advisory in v0). */
   immutable?: boolean;
+  /** Closed vocabulary for string fields; a value outside this list is a lint violation. */
+  enum?: string[];
 }
 
 /**
@@ -65,12 +67,35 @@ export interface FolderBinding {
   intent: string;
   /** Concept name(s) bound here, or null when not yet assigned (e.g. `inbox`). */
   concept: string | string[] | null;
+  /**
+   * Marks this folder as an agent-writable zone per the vault's Vault Routing
+   * Guideline SSOT. Agents may create notes here; user notes may also
+   * coexist in the same folder — per the SSOT, `created_by` (not folder
+   * membership) is the actual provenance truth, so this flag alone does not
+   * make `created_by` mandatory (see `routingLawStrict`).
+   */
+  agentWritable?: boolean;
+  /**
+   * Marks an agent-writable folder as agent-EXCLUSIVE (no coexisting user
+   * notes expected) per the SSOT — e.g. an ingest zone reserved for agents,
+   * or a zone whose governance rules require every note's author (human or
+   * agent) to declare `created_by`. Only in these folders does a missing
+   * `created_by` become a hard `routing-law` violation; other
+   * agent-writable folders are advisory-only to avoid false-positiving on
+   * legitimately created_by-less user notes.
+   */
+  routingLawStrict?: boolean;
 }
 
 /** Folder ↔ concept map with per-folder intent. */
 export interface Taxonomy {
   version: number;
   folders: Record<string, FolderBinding>;
+  /**
+   * Glob patterns (vault-relative, `**`/`*` supported) exempt from `oms audit`.
+   * Merged with the built-in default exemptions declared in vault-lint.ts.
+   */
+  exclude?: string[];
 }
 
 /** A fully loaded convention: the taxonomy plus every concept, keyed by name. */

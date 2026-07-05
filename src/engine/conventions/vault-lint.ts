@@ -20,19 +20,9 @@
 
 import { readFile, readdir } from "node:fs/promises";
 import path from "node:path";
-import type { Concept, Ontology, OntologyField } from "../../ontology/types.js";
+import type { Concept, Ontology } from "../../ontology/types.js";
 import { validateFrontmatter } from "../../conventions/validate.js";
 import { parseNote } from "../../conventions/frontmatter.js";
-
-// ── Internal extension ────────────────────────────────────────────────────────
-
-/**
- * Concept YAML files may optionally declare an `enum` array on a field.
- * TypeScript doesn't know about it (OntologyField has no `enum` key), but
- * the YAML loader passes it through at runtime. We widen locally here —
- * never modify src/ontology/types.ts for a single consumer.
- */
-type FieldWithEnum = OntologyField & { enum?: string[] };
 
 // ── Public types ──────────────────────────────────────────────────────────────
 
@@ -61,6 +51,8 @@ export interface VaultLintReport {
   violations: VaultLintViolation[];
   /** How many markdown notes with frontmatter were evaluated. */
   scannedNotes: number;
+  /** How many markdown notes were skipped because they matched an exclude glob. */
+  excludedNotes: number;
   /** Convenience flag: true when violations is empty. */
   clean: boolean;
 }
@@ -78,6 +70,13 @@ export interface VaultLintOptions {
    * Default: false (report-only).
    */
   autofixEnabled?: boolean;
+  /** Restrict the scan to a single top-level vault folder (CLI/MCP `--folder`). */
+  folder?: string;
+  /**
+   * Additional exempt glob patterns, merged with DEFAULT_EXCLUDE_GLOBS and
+   * the vault-declared `ontology.taxonomy.exclude`.
+   */
+  excludeGlobs?: readonly string[];
 }
 
 // ── Internals ─────────────────────────────────────────────────────────────────
@@ -91,6 +90,43 @@ const SKIP_DIRS = new Set([
   "_archive",
   "node_modules",
 ]);
+
+/**
+ * Default audit exemptions — deliberately not violations of anyone's
+ * contract: build artifacts, self-documenting templates, and skill files
+ * that intentionally carry no frontmatter.
+ */
+export const DEFAULT_EXCLUDE_GLOBS: readonly string[] = [
+  "25. Digital Garden/.deploy-staging/**",
+  "**/*.template.md",
+  "**/SKILL.md",
+  ".obsidian/**",
+  ".trash/**",
+  ".oms/**",
+  "_attachments/**",
+];
+
+/** Convert a `*`/`**` glob into an anchored RegExp. `**` matches across `/`, `*` does not. */
+function globToRegExp(glob: string): RegExp {
+  const GLOBSTAR = "\u0000";
+  const withPlaceholder = glob.replace(/\*\*/g, GLOBSTAR);
+  const escaped = withPlaceholder.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+  const withStar = escaped.replace(/\*/g, "[^/]*");
+  const pattern = withStar.split(GLOBSTAR).join(".*");
+  return new RegExp(`^${pattern}$`);
+}
+
+function matchesAnyGlob(notePath: string, globs: readonly string[]): boolean {
+  return globs.some((glob) => globToRegExp(glob).test(notePath));
+}
+
+/** Merge the built-in defaults with vault-declared and caller-supplied exclude globs. */
+export function resolveExcludeGlobs(
+  ontology: Ontology,
+  extra: readonly string[] = [],
+): string[] {
+  return [...DEFAULT_EXCLUDE_GLOBS, ...(ontology.taxonomy.exclude ?? []), ...extra];
+}
 
 async function* walkMarkdown(
   dir: string,
@@ -114,26 +150,39 @@ async function* walkMarkdown(
 }
 
 /**
- * Derive the set of "agent-writable" folders from the loaded ontology.
+ * Derive the set of agent-writable folders from the loaded ontology.
  *
- * A folder is agent-writable when:
- *  - It is declared in taxonomy.folders
- *  - Its bound concept is NOT null
- *  - The concept declares at least one field (i.e. it is NOT a raw-capture
- *    inbox with no structure requirements)
+ * A folder is agent-writable when the taxonomy explicitly declares
+ * `agentWritable: true` on its binding — the flag is sourced from the
+ * vault's Vault Routing Guideline SSOT, not inferred from whether the bound
+ * concept happens to declare fields (a concept can be fully specified for a
+ * user-only, curated folder too).
  */
-function agentWritableFolders(ontology: Ontology): Set<string> {
+export function agentWritableFolders(ontology: Ontology): Set<string> {
   const zones = new Set<string>();
   for (const [folder, binding] of Object.entries(ontology.taxonomy.folders)) {
-    if (binding.concept === null) continue;
-    const names = Array.isArray(binding.concept)
-      ? binding.concept
-      : [binding.concept];
-    for (const name of names) {
-      const concept = ontology.concepts.get(name);
-      if (concept && concept.fields.length > 0) {
-        zones.add(folder);
-      }
+    if (binding.agentWritable === true) zones.add(folder);
+  }
+  return zones;
+}
+
+/**
+ * Derive the set of folders where the ROUTING LAW is enforced as a hard,
+ * per-note requirement (missing `created_by` = violation).
+ *
+ * This is a strict subset of `agentWritableFolders()`: per the SSOT (R5),
+ * `created_by` — not folder membership — is the real provenance signal, and
+ * several agent-writable zones (e.g. `00. Inbox`, `15. Work`, `50. AI`)
+ * knowingly allow user notes to coexist without `created_by`. Enforcing the
+ * check there would false-positive on legitimate user notes. Only folders
+ * the SSOT marks agent-EXCLUSIVE, or whose own governance text mandates
+ * `created_by` for every author, should set `routingLawStrict: true`.
+ */
+export function routingLawStrictFolders(ontology: Ontology): Set<string> {
+  const zones = new Set<string>();
+  for (const [folder, binding] of Object.entries(ontology.taxonomy.folders)) {
+    if (binding.agentWritable === true && binding.routingLawStrict === true) {
+      zones.add(folder);
     }
   }
   return zones;
@@ -171,7 +220,7 @@ function checkEnum(
   notePath: string,
 ): VaultLintViolation[] {
   const violations: VaultLintViolation[] = [];
-  for (const field of concept.fields as FieldWithEnum[]) {
+  for (const field of concept.fields) {
     if (!field.enum || field.enum.length === 0) continue;
     const value = frontmatter[field.name];
     if (value === undefined || value === null) continue; // required check handles missing
@@ -292,11 +341,23 @@ export async function lintVault(
     // protocol for M5 vault mutations is fully specified and approved.
   }
 
-  const agentZones = agentWritableFolders(ontology);
+  // Routing-law fires only in agent-EXCLUSIVE zones (see routingLawStrictFolders
+  // docstring) — broader agent-writable zones are advisory to avoid
+  // false-positiving on coexisting user notes without `created_by`.
+  const agentZones = routingLawStrictFolders(ontology);
+  const excludeGlobs = resolveExcludeGlobs(ontology, options.excludeGlobs ?? []);
   const violations: VaultLintViolation[] = [];
   let scannedNotes = 0;
+  let excludedNotes = 0;
 
-  for await (const notePath of walkMarkdown(vaultRoot, vaultRoot)) {
+  const walkRoot = options.folder ? path.join(vaultRoot, options.folder) : vaultRoot;
+
+  for await (const notePath of walkMarkdown(walkRoot, vaultRoot)) {
+    if (matchesAnyGlob(notePath, excludeGlobs)) {
+      excludedNotes++;
+      continue;
+    }
+
     let raw: string;
     try {
       raw = await readFile(path.join(vaultRoot, notePath), "utf-8");
@@ -327,5 +388,5 @@ export async function lintVault(
     );
   }
 
-  return { violations, scannedNotes, clean: violations.length === 0 };
+  return { violations, scannedNotes, excludedNotes, clean: violations.length === 0 };
 }

@@ -1,7 +1,8 @@
 import { readFile, readdir } from "node:fs/promises";
 import path from "node:path";
 import { parseNote } from "../conventions/frontmatter.js";
-import type { Concept, FieldType, OntologyField, OntologyLens } from "../ontology/types.js";
+import { resolveConcept } from "../ontology/resolver.js";
+import type { Concept, FieldType, Ontology, OntologyField, OntologyLens } from "../ontology/types.js";
 
 export interface ObservedField {
   readonly name: string;
@@ -156,6 +157,84 @@ export async function collectObservedFields(opts: {
     .sort((left, right) => left.folder.localeCompare(right.folder));
 }
 
+// ── Enum drift detection ──────────────────────────────────────────────────────
+
+/** One frontmatter value observed outside a field's declared `enum`. */
+export interface ObservedFieldValueDrift {
+  readonly folder: string;
+  readonly field: string;
+  readonly value: string;
+  readonly count: number;
+}
+
+/**
+ * Scan the vault for string values that violate a declared `enum` constraint,
+ * grouped by folder/field/value with a frequency count. This is the
+ * re-runnable "new value drifted in" detector referenced in `oms audit
+ * --suggest-fields`: it turns silent drift (e.g. a capture pipeline emitting
+ * an unregistered `type` value) into an actionable, ranked report.
+ *
+ * Only fields with a non-empty `enum` on the note's resolved concept are
+ * considered. Notes that fail to parse are silently skipped (never throws).
+ */
+export async function collectObservedFieldValues(opts: {
+  readonly vault: string;
+  readonly ontology: Ontology;
+  /** Cap files scanned per folder. Omit for a full, uncapped vault scan. */
+  readonly maxFilesPerFolder?: number;
+}): Promise<readonly ObservedFieldValueDrift[]> {
+  const drift = new Map<string, Map<string, Map<string, { count: number }>>>();
+  const filesByFolder = new Map<string, number>();
+
+  for await (const file of walkVaultMarkdown(opts.vault, opts.vault)) {
+    const folder = firstFolder(file.relativePath);
+    if (folder === null) continue;
+
+    if (opts.maxFilesPerFolder !== undefined) {
+      const seen = filesByFolder.get(folder) ?? 0;
+      if (seen >= opts.maxFilesPerFolder) continue;
+      filesByFolder.set(folder, seen + 1);
+    }
+
+    const concept = resolveConcept(opts.ontology, file.relativePath);
+    if (!concept) continue;
+
+    const raw = await readFile(file.fullPath, "utf-8");
+    const parsed = parseNote(raw);
+    if (parsed.diagnostics.length > 0) continue;
+
+    for (const field of concept.fields) {
+      if (!field.enum || field.enum.length === 0) continue;
+      const value = parsed.frontmatter[field.name];
+      if (typeof value !== "string" || value.trim() === "") continue;
+      if (field.enum.includes(value)) continue;
+
+      const byField = drift.get(folder) ?? new Map<string, Map<string, { count: number }>>();
+      drift.set(folder, byField);
+      const byValue = byField.get(field.name) ?? new Map<string, { count: number }>();
+      byField.set(field.name, byValue);
+      const entry = byValue.get(value);
+      if (entry) {
+        entry.count += 1;
+      } else {
+        byValue.set(value, { count: 1 });
+      }
+    }
+  }
+
+  const results: ObservedFieldValueDrift[] = [];
+  for (const [folder, byField] of drift) {
+    for (const [field, byValue] of byField) {
+      for (const [value, entry] of byValue) {
+        results.push({ folder, field, value, count: entry.count });
+      }
+    }
+  }
+
+  return results.sort(
+    (left, right) => right.count - left.count || left.value.localeCompare(right.value),
+  );
+}
 function observedFieldIntent(field: ObservedField): string {
   return `Observed frontmatter field "${field.name}" in existing vault notes (${field.count} sample${field.count === 1 ? "" : "s"}).`;
 }

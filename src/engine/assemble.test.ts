@@ -202,14 +202,22 @@ describe.skipIf(!SMOKE_ENABLED)(
   "assembleEngine — real GGUF smoke (OMS_MODEL_PATH or cached model required)",
   () => {
     let engine: Awaited<ReturnType<typeof assembleEngine>> | null = null;
+    let savedUpstage: string | undefined;
 
     beforeAll(() => {
+      // Isolate the GGUF path: requireRealEmbeddingProvider() prefers
+      // UPSTAGE_API_KEY over modelPath, so a key in the ambient environment
+      // would assemble the 4096d Upstage provider and break the 768d
+      // assertions this block exists to prove.
+      savedUpstage = process.env["UPSTAGE_API_KEY"];
+      delete process.env["UPSTAGE_API_KEY"];
       createFixture();
     });
 
     afterAll(async () => {
       await engine?.dispose();
       cleanupFixture();
+      if (savedUpstage !== undefined) process.env["UPSTAGE_API_KEY"] = savedUpstage;
     });
 
     it(

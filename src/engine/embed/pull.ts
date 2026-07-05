@@ -22,9 +22,9 @@ const GGUF_EMBEDDING_DIMENSIONS = 768;
  * Recommended Hugging Face repository and filename.
  * Q8_0 quantisation gives the best quality/size ratio for inference.
  */
-const GGUF_HF_REPO = "lm-kit/embedding-gemma-300m-gguf";
-const GGUF_HF_FILE = "EmbeddingGemma-300M-Q8_0.gguf";
-const GGUF_DEFAULT_DEST = "~/.oms/models";
+const GGUF_HF_REPO = "ggml-org/embeddinggemma-300M-GGUF";
+const GGUF_HF_FILE = "embeddinggemma-300M-Q8_0.gguf";
+const GGUF_DEFAULT_DEST = "$HOME/.oms/models";
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -79,23 +79,26 @@ export function pullEngineModels(
   const upstageConfigured = Boolean(process.env["UPSTAGE_API_KEY"]);
 
   const pullCommand = [
-    `# ── Step 1: Install Hugging Face CLI (one-time) ───────────────────────────`,
-    `pip install huggingface_hub   # or: brew install huggingface-cli`,
+    `# ── Step 1: Download EmbeddingGemma-300M (768d, Q8_0, ~318 MB) ───────────`,
+    `# Repository : https://huggingface.co/${GGUF_HF_REPO}  (public — no token)`,
+    `# File       : ${GGUF_HF_FILE}`,
+    `mkdir -p ${GGUF_DEFAULT_DEST}`,
+    `curl -fL --retry 3 -C - \\`,
+    `  -o ${GGUF_DEFAULT_DEST}/${GGUF_HF_FILE} \\`,
+    `  https://huggingface.co/${GGUF_HF_REPO}/resolve/main/${GGUF_HF_FILE}`,
     ``,
-    `# ── Step 2: Download EmbeddingGemma-300M (768d, Q8_0) ────────────────────`,
-    `# Repository : https://huggingface.co/${GGUF_HF_REPO}`,
-    `# File       : ${GGUF_HF_FILE}  (~300 MB)`,
-    `huggingface-cli download ${GGUF_HF_REPO} ${GGUF_HF_FILE} \\`,
-    `  --local-dir ${GGUF_DEFAULT_DEST}`,
+    `# Alternative (Hugging Face CLI):`,
+    `#   pip install huggingface_hub   # or: brew install huggingface-cli`,
+    `#   huggingface-cli download ${GGUF_HF_REPO} ${GGUF_HF_FILE} --local-dir ${GGUF_DEFAULT_DEST}`,
     ``,
-    `# ── Step 3: Configure the engine ─────────────────────────────────────────`,
+    `# ── Step 2: Configure the engine ─────────────────────────────────────────`,
     `export OMS_MODEL_PATH="${GGUF_DEFAULT_DEST}/${GGUF_HF_FILE}"`,
     ``,
     `# ── Optional: Upstage Solar (4096d, API-based, commercial opt-in) ─────────`,
     `# Overrides GGUF when set; do NOT set alongside OMS_MODEL_PATH for GGUF.`,
     `export UPSTAGE_API_KEY="<your-key>"`,
     ``,
-    `# ── Step 4: Run the golden-set parity harness ────────────────────────────`,
+    `# ── Step 3: Run the golden-set parity harness ────────────────────────────`,
     `RUN_GOLDEN=1 OMS_MODEL_PATH="${GGUF_DEFAULT_DEST}/${GGUF_HF_FILE}" npx vitest run test/golden-set`,
   ].join("\n");
 
